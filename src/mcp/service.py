@@ -19,6 +19,7 @@ from ..models import AIProvider, Config, ContentItem, configured_models
 from ..orchestrator import HorizonOrchestrator
 from ..processing import ProfileRegistry
 from ..processing.collection_window import collection_hours
+from ..services.publisher import localized_items
 from ..storage.manager import StorageManager
 from .errors import HorizonMcpError
 from .horizon_adapter import (
@@ -83,6 +84,19 @@ def _redact_config(value: Any, key: str = "") -> Any:
     except ValueError:
         pass
     return value
+
+
+def _validated_collection_hours(hours: int) -> int:
+    try:
+        return collection_hours(hours)
+    except ValueError as exc:
+        raise HorizonMcpError(code="HZ_INVALID_INPUT", message=f"{exc}.") from exc
+
+
+def _summary_language(config: Config, override: str | None) -> str:
+    if override is not None:
+        return override
+    return config.ai.languages[0] if config.ai.languages else "en"
 
 
 def _default_runs_root() -> Path:
@@ -167,10 +181,13 @@ class HorizonPipelineService:
                 details={"run_id": run_id, "stage": stage},
             ) from exc
 
-    def get_run_summary(self, run_id: str, language: str = "zh") -> dict[str, Any]:
-        """Read generated markdown summary for a run."""
+    def get_run_summary(self, run_id: str, language: str | None = None) -> dict[str, Any]:
+        """Read a run summary, defaulting to the most recently generated language."""
 
         try:
+            if language is None:
+                # Older runs without summary metadata used the Chinese default.
+                language = self.run_store.load_meta(run_id).get("summary_language") or "zh"
             markdown = self.run_store.load_summary(run_id, language)
         except FileNotFoundError as exc:
             raise HorizonMcpError(
@@ -295,7 +312,7 @@ class HorizonPipelineService:
 
     async def fetch_items(
         self,
-        hours: int = 24,
+        hours: int | None = None,
         run_id: str | None = None,
         horizon_path: str | None = None,
         config_path: str | None = None,
@@ -306,22 +323,23 @@ class HorizonPipelineService:
 
     async def _fetch(
         self,
-        hours: int,
+        hours: int | None,
         run_id: str | None,
         horizon_path: str | None,
         config_path: str | None,
         sources: list[str] | None,
     ) -> tuple[dict[str, Any], list[ContentItem], HorizonOrchestrator]:
-        try:
-            hours = collection_hours(hours)
-        except ValueError as exc:
-            raise HorizonMcpError(code="HZ_INVALID_INPUT", message=f"{exc}.") from exc
+        # Reject an explicit invalid override before loading the workspace config.
+        if hours is not None:
+            hours = _validated_collection_hours(hours)
 
         ctx, selected_sources, unknown_sources = self._build_context(
             horizon_path=horizon_path,
             config_path=config_path,
             sources=sources,
         )
+        if hours is None:
+            hours = _validated_collection_hours(ctx.config.collection.time_window_hours)
 
         orchestrator = self._orchestrator(ctx)
 
@@ -526,6 +544,7 @@ class HorizonPipelineService:
                 "citation_count": citation_count,
             },
         )
+        self._check_enrichment(run_id, meta)
 
         return {
             "run_id": run_id,
@@ -538,15 +557,26 @@ class HorizonPipelineService:
             "meta": meta,
         }
 
+    @staticmethod
+    def _check_enrichment(run_id: str, meta: dict[str, Any]) -> None:
+        if meta.get("enrichment_status") == "failure":
+            raise HorizonMcpError(
+                code="HZ_ENRICHMENT_FAILED",
+                message=f"Enrichment failed for all selected items in run_id={run_id}. Retry enrichment before generating a summary.",
+                details={"run_id": run_id, "failed_ids": meta.get("enrichment_failed_ids", [])},
+            )
+
     async def generate_summary(
         self,
         run_id: str,
-        language: str = "zh",
+        language: str | None = None,
         source_stage: str | None = None,
         horizon_path: str | None = None,
         config_path: str | None = None,
         save_to_horizon_data: bool = False,
     ) -> dict[str, Any]:
+        # A failed batch removes the enriched stage; don't silently render filtered items.
+        self._check_enrichment(run_id, self.get_run_meta(run_id)["meta"])
         stage = self.run_store.latest_stage(run_id) if source_stage is None else source_stage
         if stage is None:
             raise HorizonMcpError(
@@ -566,7 +596,7 @@ class HorizonPipelineService:
             profile_names=profiles.names, profile_order=profiles.digest_order(ctx.config.digest)
         )
         return await self._render_summary(
-            run_id, stage, items, language,
+            run_id, stage, items, _summary_language(ctx.config, language),
             total_fetched=self._total_fetched(run_id, fallback=len(items)),
             summarizer=summarizer,
             storage=make_storage(ctx.config_path) if save_to_horizon_data else None,
@@ -583,6 +613,8 @@ class HorizonPipelineService:
         summarizer: DailySummarizer,
         storage: StorageManager | None,
     ) -> dict[str, Any]:
+        if stage == "enriched":
+            items = localized_items(items, language)
         date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         summary = await summarizer.generate_summary(
             items,
@@ -620,7 +652,7 @@ class HorizonPipelineService:
 
     async def run_pipeline(
         self,
-        hours: int = 24,
+        hours: int | None = None,
         languages: list[str] | None = None,
         threshold: float | None = None,
         horizon_path: str | None = None,
@@ -661,11 +693,7 @@ class HorizonPipelineService:
         stage = "filtered"
         if enrich and items:
             result["enrich"] = await self._enrich(run_id, items, orchestrator)
-            if result["enrich"]["status"] == "failure":
-                # Enrichment mutates items in place. Only the saved filter output is clean.
-                items = dicts_to_items(self._read_stage_payload(run_id, "filtered"))
-            else:
-                stage = "enriched"
+            stage = "enriched"
 
         result["summaries"] = [
             await self._render_summary(
@@ -709,6 +737,17 @@ class HorizonPipelineService:
         config_path: str | None,
     ) -> tuple[list[ContentItem], PipelineContext]:
         payload = self._read_stage_payload(run_id, stage)
+        if horizon_path is None or config_path is None:
+            meta = self.run_store.load_meta(run_id)
+            workspace = meta.get("horizon_path")
+            # A different workspace must not inherit the old workspace's config.
+            if config_path is None and (
+                horizon_path is None or not workspace
+                or Path(horizon_path).expanduser().resolve() == Path(workspace)
+            ):
+                config_path = meta.get("config_path")
+            if horizon_path is None:
+                horizon_path = workspace
         ctx, _, _ = self._build_context(horizon_path=horizon_path, config_path=config_path, sources=None)
         return dicts_to_items(payload), ctx
 
@@ -781,7 +820,7 @@ class HorizonPipelineService:
     async def send_webhook(
         self,
         date: str,
-        language: str = "zh",
+        language: str | None = None,
         important_items: int = 0,
         all_items: int = 0,
         result: str = "success",
@@ -808,7 +847,7 @@ class HorizonPipelineService:
         notifier = WebhookNotifier(webhook_config, console=self.console)
         variables = {
             "date": date,
-            "language": language,
+            "language": _summary_language(ctx.config, language),
             "important_items": important_items,
             "all_items": all_items,
             "result": result,

@@ -77,14 +77,39 @@ def test_send_daily_summary_uses_smtp_username_when_configured(monkeypatch):
     config = _email_config(smtp_username="resend")
     manager = EmailManager(config)
 
-    manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
+    sent = manager.send_daily_summary("# Hello", "Daily", ["user@example.com"])
 
     smtp = FakeSMTP.instances[0]
+    assert sent == 1
     assert smtp.login_calls == [("resend", "secret")]
     assert len(smtp.messages) == 1
     assert isinstance(smtp.messages[0], MIMEMultipart)
     assert smtp.messages[0]["From"] == "Horizon Daily <noreply@example.com>"
     assert smtp.messages[0]["To"] == "user@example.com"
+
+
+def test_daily_summary_counts_only_accepted_recipients(monkeypatch):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    manager = EmailManager(_email_config())
+    smtp = FakeSMTP("smtp.example.com", 465)
+    smtp.send_message = Mock(side_effect=[None, OSError("rejected"), None])
+    monkeypatch.setattr(manager, "_open_smtp", lambda: smtp)
+
+    recipients = ["a@example.com", "b@example.com", "c@example.com"]
+    assert manager.send_daily_summary("# Hello", "Daily", recipients) == 2
+    assert smtp.send_message.call_count == 3
+
+
+def test_daily_summary_reports_zero_on_connection_failure_or_no_subscribers(monkeypatch):
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    manager = EmailManager(_email_config())
+    connect = Mock(side_effect=OSError("offline"))
+    monkeypatch.setattr(manager, "_open_smtp", connect)
+
+    assert manager.send_daily_summary("# Hello", "Daily", []) == 0
+    connect.assert_not_called()
+    assert manager.send_daily_summary("# Hello", "Daily", ["user@example.com"]) == 0
+    connect.assert_called_once()
 
 
 def test_send_daily_summary_falls_back_to_email_address_for_smtp_login(monkeypatch):
@@ -126,6 +151,31 @@ def test_open_smtp_closes_connection_when_starttls_fails(monkeypatch):
         EmailManager(_email_config(smtp_port=587))._open_smtp()
 
     assert FakeSMTP.instances[0].closed is True
+
+
+@pytest.mark.parametrize("language,rtl", [
+    ("ar", True), ("ar-SA", True), ("fa", True), ("he", True), ("ur", True), ("en", False), ("zh", False),
+])
+def test_send_daily_summary_lays_out_right_to_left_languages(monkeypatch, language, rtl):
+    from bs4 import BeautifulSoup
+
+    monkeypatch.setenv("EMAIL_PASSWORD", "secret")
+    monkeypatch.setattr("src.services.email.smtplib.SMTP_SSL", FakeSMTP)
+    FakeSMTP.instances = []
+
+    EmailManager(_email_config()).send_daily_summary(
+        "# عنوان\n\nنص", "Daily", ["user@example.com"], language=language
+    )
+
+    part = FakeSMTP.instances[0].messages[0].get_payload()[1]
+    soup = BeautifulSoup(part.get_payload(decode=True).decode(), "html.parser")
+    wrapper = soup.select_one('div[dir="rtl"]')
+    assert (wrapper is not None) is rtl
+    if rtl:
+        assert wrapper["class"] == ["rtl"] and wrapper["lang"] == language
+        assert wrapper.h1.get_text() == "عنوان"
+        assert wrapper.select_one(".footer") is None
+    assert soup.select_one(".footer") is not None
 
 
 def test_send_daily_summary_escapes_raw_html(monkeypatch):

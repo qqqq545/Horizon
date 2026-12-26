@@ -6,7 +6,9 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from .localization import LABELS, get_labels, normalize_language  # noqa: F401  (LABELS re-exported)
+from .localization import (  # noqa: F401  (LABELS re-exported)
+    LABELS, block_lead, get_labels, isolate, isolate_ltr, normalize_language,
+)
 from .markdown_utils import MARKDOWN_BACKSLASH_RE
 from ..common.links import encode_digest_url, http_link
 from ..models import ContentItem
@@ -39,6 +41,11 @@ def _escape_markdown(value: object) -> str:
     escaped = _MARKDOWN_SPECIAL.sub(r"\\\1", escaped)
     escaped = _MARKDOWN_BLOCK_START.sub(r"\1\\\2", escaped)
     return _MARKDOWN_ORDERED_START.sub(r"\1\\\2", escaped)
+
+
+def _markdown_text(value: object, language: str) -> str:
+    """Escape literal text before isolating its direction in an RTL digest."""
+    return isolate_ltr(_escape_markdown(value), language)
 
 
 def _code_span(value: object) -> str:
@@ -220,12 +227,12 @@ class DailySummarizer:
         body_sections = []
         view = self.build_view(items, language)
         for group in view.groups:
-            profile_name = _escape_markdown(group.name)
+            profile_name = _markdown_text(group.name, language)
             if language == "zh":
                 profile_name = _pangu(profile_name)
             toc_entries = [f"**{profile_name}**"]
             for view_item in group.items:
-                title = _escape_markdown(view_item.title)
+                title = _markdown_text(view_item.title, language)
                 if language == "zh":
                     title = _pangu(title)
                 toc_entries.append(
@@ -272,12 +279,12 @@ class DailySummarizer:
         sections = []
         view = self.build_view(items, language)
         for group in view.groups:
-            profile_name = _escape_markdown(group.name)
+            profile_name = _markdown_text(group.name, language)
             if language == "zh":
                 profile_name = _pangu(profile_name)
             entries = [f"**{profile_name}**"]
             for view_item in group.items:
-                title = _escape_markdown(view_item.title)
+                title = _markdown_text(view_item.title, language)
                 if language == "zh":
                     title = _pangu(title)
                 url = _safe_url(view_item.item.url)
@@ -332,8 +339,7 @@ class DailySummarizer:
         """Format a single ContentItem into Markdown."""
         artifact = item.processing.artifacts.get(language) if item.processing else None
         analysis = item.processing.analysis if item.processing else None
-        _title = title_override or (artifact.title if artifact else item.title)
-        title = _escape_markdown(_title)
+        title = _markdown_text(title_override or (artifact.title if artifact else item.title), language)
         raw_url = str(item.url)
         url = _safe_url(raw_url)
         score = (
@@ -345,17 +351,13 @@ class DailySummarizer:
         )
         meta = item.metadata
 
-        summary = analysis.summary if not artifact and analysis else ""
+        summary = _markdown_text(analysis.summary, language) if not artifact and analysis else ""
         primary_block = (
             next((block for block in artifact.blocks if block.primary), None)
             if artifact
             else None
         )
-
-        summary = _escape_markdown(summary)
-        primary_content = (
-            _escape_markdown(primary_block.content) if primary_block else ""
-        )
+        primary_content = _markdown_text(primary_block.content, language) if primary_block else ""
 
         if language == "zh":
             title = _pangu(title)
@@ -366,11 +368,10 @@ class DailySummarizer:
         source_type = item.source_type.value
         source_parts = [_escape_markdown(source_type)]
         if meta.get("subreddit"):
-            source_parts.append(_escape_markdown(f"r/{meta['subreddit']}"))
-        if meta.get("feed_name"):
-            source_parts.append(_escape_markdown(meta["feed_name"]))
-        else:
-            source_parts.append(_escape_markdown(item.author or "unknown"))
+            source_parts.append(_markdown_text(f"r/{meta['subreddit']}", language))
+        # Names are isolated one by one: horizon.js finds the source line by its first word.
+        name = meta.get("feed_name") or item.author or "unknown"
+        source_parts.append(_markdown_text(name, language))
         if item.published_at:
             source_parts.append(labels["published_at"].format(dt=item.published_at))
         source_line = " \u00b7 ".join(source_parts)  # ·
@@ -398,17 +399,17 @@ class DailySummarizer:
                 if block.primary:
                     continue
                 block_title = _escape_markdown(block.title)
-                block_content = _escape_markdown(block.content)
+                block_content = _markdown_text(block.content, language)
                 if language == "zh":
                     block_title = _pangu(block_title)
                     block_content = _pangu(block_content)
-                lines.extend(["", f"**「{block_title}」** {block_content}"])
+                lines.extend(["", f"{block_lead(block_title, language)} {block_content}"])
 
         sources = artifact.sources if artifact else []
         if sources:
             reference_items = []
             for source in sources:
-                reference_title = html.escape(source.title, quote=True)
+                reference_title = isolate_ltr(html.escape(source.title, quote=True), language)
                 reference_url = _safe_url(source.url)
                 if reference_url:
                     reference_items.append(f'<li><a href="{reference_url}">{reference_title}</a></li>\n')
@@ -422,7 +423,7 @@ class DailySummarizer:
 
         tags = [tag for tag in map(_code_span, analysis.tags) if tag] if analysis else []
         if tags:
-            tags_str = ", ".join([f"`#{tag}`" for tag in tags])
+            tags_str = labels["tag_separator"].join([isolate(f"`#{tag}`", language) for tag in tags])
             lines.append("")
             lines.append(f"**{labels['tags']}**: {tags_str}")
 

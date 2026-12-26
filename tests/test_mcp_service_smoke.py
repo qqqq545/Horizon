@@ -15,6 +15,8 @@ from src.models import (
     Comment,
     Config,
     ContentAnalysis,
+    ContentArtifact,
+    ContentBlock,
     ContentItem,
     DigestConfig,
     ProcessingConfig,
@@ -222,6 +224,58 @@ def pipeline_config(tmp_path: Path, monkeypatch) -> dict[str, str]:
     }
 
 
+@pytest.mark.parametrize("method", ["fetch_items", "run_pipeline"])
+@pytest.mark.parametrize(
+    "configured, override, expected",
+    [
+        (96, {}, 96),
+        (96, {"hours": 6}, 6),
+        (None, {}, 24),
+        (0, {}, None),
+        (0, {"hours": 6}, 6),
+        (96, {"hours": 0}, None),
+    ],
+)
+def test_mcp_collection_window(
+    tmp_path, monkeypatch, pipeline_config, method, configured, override, expected
+):
+    from src.mcp import server
+
+    config_path = Path(pipeline_config["config_path"])
+    config = json.loads(config_path.read_text())
+    if configured is not None:
+        config["collection"] = {"time_window_hours": configured}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    monkeypatch.setattr(server, "service", service)
+    fetch = AsyncMock(return_value=FetchReport([]))
+    monkeypatch.setattr(SourceCollector, "fetch", fetch)
+
+    # An empty source result avoids model calls while exercising both the service
+    # and the public MCP tool's real argument defaults and run metadata.
+    arguments = {**pipeline_config, **override}
+    tool = getattr(server, f"hz_{method}")
+    if expected is None:
+        with pytest.raises(HorizonMcpError, match="hours must be greater than 0") as exc:
+            asyncio.run(getattr(service, method)(**arguments))
+        assert exc.value.code == "HZ_INVALID_INPUT"
+        result = asyncio.run(tool(**arguments))
+        assert result["ok"] is False
+        assert result["error"]["code"] == "HZ_INVALID_INPUT"
+        fetch.assert_not_called()
+        return
+
+    response = asyncio.run(getattr(service, method)(**arguments))
+    assert response["meta"]["hours"] == expected
+    result = asyncio.run(tool(**arguments))
+    assert result["ok"] is True
+    assert result["data"]["meta"]["hours"] == expected
+    assert fetch.await_count == 2
+    for call in fetch.await_args_list:
+        seconds = (datetime.now(timezone.utc) - call.args[0]).total_seconds()
+        assert abs(seconds - expected * 3600) < 5
+
+
 def test_disabled_github_sources_do_not_trigger_token_warning(tmp_path, pipeline_config, monkeypatch):
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     path = Path(pipeline_config["config_path"])
@@ -282,6 +336,49 @@ def test_pipeline_counts_before_merging_but_scores_only_unique_items(
 
     resumed = asyncio.run(service.generate_summary(run_id, **pipeline_config))
     assert resumed["total_fetched"] == 2
+
+
+def test_summary_defaults_to_config_then_reads_last_generated_language(tmp_path, monkeypatch, pipeline_config):
+    from src.mcp import server
+
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    monkeypatch.setattr(server, "service", service)
+    run_id = service.run_store.create_run()
+    service.run_store.save_items(run_id, "filtered", [])
+    path = Path(pipeline_config["config_path"])
+    config = json.loads(path.read_text())
+    config["ai"]["languages"] = ["ru", "en"]
+    path.write_text(json.dumps(config))
+
+    result = asyncio.run(server.hz_generate_summary(run_id, **pipeline_config))
+    assert result["data"]["language"] == "ru"
+    assert server.hz_get_run_summary(run_id)["data"]["language"] == "ru"
+    asyncio.run(service.generate_summary(run_id, language="en", **pipeline_config))
+    assert service.get_run_summary(run_id)["language"] == "en"
+    assert service.get_run_summary(run_id, "ru")["language"] == "ru"
+
+
+def test_stages_reuse_fetch_paths_unless_overridden(tmp_path, monkeypatch, pipeline_config):
+    service = HorizonPipelineService(runs_root=tmp_path / "runs")
+    monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=FetchReport([])))
+    result = asyncio.run(service.fetch_items(**pipeline_config))
+    run_id = result["run_id"]
+    other = tmp_path / "other"
+    (other / "data").mkdir(parents=True)
+    default = other / "data/config.json"
+    default.write_bytes(Path(pipeline_config["config_path"]).read_bytes())
+    monkeypatch.setenv("HORIZON_PATH", str(other))
+
+    def paths(workspace=None, config=None):
+        _, ctx = service._load_stage_items(run_id, "raw", workspace, config)
+        return ctx.horizon_path, ctx.config_path
+
+    original = Path(pipeline_config["horizon_path"])
+    custom = Path(pipeline_config["config_path"])
+    assert paths(config=str(default)) == (original, default)
+    assert paths(str(other)) == (other, default)
+    assert paths(str(original)) == paths() == (original, custom)
+    assert asyncio.run(service.generate_summary(run_id))["language"] == "en"
 
 
 def test_pipeline_reuses_setup_only_within_one_run(tmp_path, monkeypatch, pipeline_config) -> None:
@@ -662,30 +759,39 @@ def test_run_pipeline_skips_enrichment_when_filter_is_empty(
         assert Path(summary["summary_path"]).is_file()
 
 
-@pytest.mark.parametrize("batch,stage", [
-    (EnrichmentBatchResult(succeeded_ids=["story"]), "enriched"),
-    (EnrichmentBatchResult(failures={"story": "failed"}), "filtered"),
-])
-def test_run_pipeline_summarizes_last_completed_stage(
-    tmp_path: Path, monkeypatch, pipeline_config, batch, stage
+def test_failed_enrichment_blocks_pipeline_and_staged_publication_until_retry(
+    tmp_path: Path, monkeypatch, pipeline_config
 ) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
     report = FetchReport([SourceFetchOutcome("RSS Feeds", "success", [make_item("story", score=9)])])
     monkeypatch.setattr(SourceCollector, "fetch", AsyncMock(return_value=report))
     monkeypatch.setattr(HorizonOrchestrator, "analyze_items", AsyncMock(side_effect=lambda items: items))
 
-    async def enrich(orchestrator, items):
-        items[0].title = "Enriched title"
-        return batch
+    failure = EnrichmentBatchResult(failures={"story": "failed"})
+    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", AsyncMock(return_value=failure))
+    with pytest.raises(HorizonMcpError) as error:
+        asyncio.run(service.run_pipeline(**pipeline_config, save_to_horizon_data=True))
+    assert error.value.code == "HZ_ENRICHMENT_FAILED"
+    run_id = error.value.details["run_id"]
+    assert error.value.details["failed_ids"] == ["story"]
+    assert service.run_store.latest_stage(run_id) == "filtered"
+    with pytest.raises(HorizonMcpError) as staged:
+        asyncio.run(service.generate_summary(run_id, save_to_horizon_data=True))
+    assert staged.value.code == "HZ_ENRICHMENT_FAILED"
+    assert not list(tmp_path.rglob("*.md"))
 
-    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", enrich)
+    async def retry(orchestrator, items):
+        items[0].processing.artifacts["en"] = ContentArtifact(
+            language="en", title="Enriched title",
+            blocks=[ContentBlock(id="summary", title="Summary", content="Recovered", primary=True)],
+        )
+        return EnrichmentBatchResult(succeeded_ids=["story"])
 
-    result = asyncio.run(service.run_pipeline(**pipeline_config))
-
-    assert [summary["source_stage"] for summary in result["summaries"]] == [stage]
-    assert result["enrich"]["status"] == batch.status
-    assert ("Enriched title" in result["summaries"][0]["preview"]) == (stage == "enriched")
-    assert service.run_store.load_items(result["run_id"], "filtered")[0]["title"] == "Item story"
+    monkeypatch.setattr(HorizonOrchestrator, "enrich_items", retry)
+    asyncio.run(service.enrich_items(run_id))
+    result = asyncio.run(service.generate_summary(run_id))
+    assert result["items_used"] == 1
+    assert "Recovered" in result["preview"]
 
 
 def test_enrich_items_propagates_batch_failure(tmp_path: Path, monkeypatch) -> None:
@@ -707,12 +813,16 @@ def test_enrich_items_propagates_batch_failure(tmp_path: Path, monkeypatch) -> N
 
 
 def test_enrich_items_reports_partial_failure_truthfully(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, pipeline_config
 ) -> None:
     service = HorizonPipelineService(runs_root=tmp_path / "mcp-runs")
     service.run_store.create_run("run-partial")
     successful_item = make_item("successful", score=9.0)
     failed_item = make_item("failed", score=8.0)
+    successful_item.processing.artifacts["en"] = ContentArtifact(
+        language="en", title="Published story",
+        blocks=[ContentBlock(id="summary", title="Summary", content="Full story", primary=True)],
+    )
 
     class PartiallyFailingOrchestrator:
         async def enrich_items(self, items):  # type: ignore[no-untyped-def]
@@ -721,13 +831,8 @@ def test_enrich_items_reports_partial_failure_truthfully(
                 failures={failed_item.id: "ValueError: empty story"},
             )
 
-    ctx = SimpleNamespace(
-        config=SimpleNamespace(ai=SimpleNamespace(provider="openai", languages=["en"])),
-    )
-    monkeypatch.setattr(
-        service,
-        "_load_stage_items",
-        lambda **kwargs: ([successful_item, failed_item], ctx),
+    service.run_store.save_items(
+        "run-partial", "filtered", horizon_adapter.items_to_dicts([successful_item, failed_item])
     )
     monkeypatch.setattr(
         service,
@@ -735,7 +840,7 @@ def test_enrich_items_reports_partial_failure_truthfully(
         lambda loaded_ctx: PartiallyFailingOrchestrator(),
     )
 
-    result = asyncio.run(service.enrich_items("run-partial"))
+    result = asyncio.run(service.enrich_items("run-partial", **pipeline_config))
 
     assert result["status"] == "partial_failure"
     assert result["enriched"] == 1
@@ -744,6 +849,12 @@ def test_enrich_items_reports_partial_failure_truthfully(
     assert result["meta"]["enrichment_status"] == "partial_failure"
     assert result["meta"]["enriched_count"] == 1
     assert len(service.run_store.load_items("run-partial", "enriched")) == 2
+    summary = asyncio.run(service.generate_summary("run-partial", **pipeline_config))
+    assert summary["items_used"] == 1
+    assert "Published story" in summary["preview"]
+    assert "Item failed" not in summary["preview"]
+    other = asyncio.run(service.generate_summary("run-partial", language="zh", **pipeline_config))
+    assert other["items_used"] == 0
 
 
 def test_enrich_items_does_not_create_stage_when_all_items_fail(
@@ -763,10 +874,10 @@ def test_enrich_items_does_not_create_stage_when_all_items_fail(
     monkeypatch.setattr(service, "_load_stage_items", lambda **kwargs: ([item], ctx))
     monkeypatch.setattr(service, "_orchestrator", lambda loaded_ctx: FailingOrchestrator())
 
-    result = asyncio.run(service.enrich_items("run-all-failed"))
-
-    assert result["status"] == "failure"
-    assert result["artifact"] is None
+    with pytest.raises(HorizonMcpError) as error:
+        asyncio.run(service.enrich_items("run-all-failed"))
+    assert error.value.code == "HZ_ENRICHMENT_FAILED"
+    assert service.run_store.load_meta("run-all-failed")["enrichment_status"] == "failure"
     assert service.run_store.has_stage("run-all-failed", "enriched") is False
 
 
@@ -779,7 +890,7 @@ def test_send_webhook_reports_delivery_failure_truthfully(
         service,
         "_build_context",
         lambda **kwargs: (
-            SimpleNamespace(config=SimpleNamespace(webhook=webhook_config)),
+            SimpleNamespace(config=SimpleNamespace(webhook=webhook_config, ai=SimpleNamespace(languages=["en"]))),
             [],
             [],
         ),
@@ -801,6 +912,7 @@ def test_send_webhook_reports_delivery_failure_truthfully(
 
     result = asyncio.run(service.send_webhook(date="2026-04-24", summary="digest"))
 
+    assert result["variables"]["language"] == "en"
     assert result["sent"] is False
     assert result["status"] == "platform_failure"
     assert result["status_code"] == 200
