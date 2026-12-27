@@ -1,7 +1,6 @@
 """Interactive setup wizard for Horizon configuration."""
 
 import argparse
-import json
 import os
 import sys
 from pathlib import Path
@@ -9,9 +8,10 @@ from typing import Dict, List, Optional
 
 from dotenv import load_dotenv
 from rich.console import Console
-from rich.prompt import Prompt, Confirm
-from rich.table import Table
 from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+from rich.text import Text
 
 from ..cli.arguments import add_data_dir_arguments, add_log_level_argument
 from ..cli.logging import configure_logging
@@ -121,10 +121,10 @@ def configure_ai() -> Optional[AIConfig]:
     # Check if the key is actually set
     if api_key_env and not os.getenv(api_key_env):
         console.print(
-            f"[yellow]⚠  {api_key_env} is not set in environment or .env file.[/yellow]"
+            f"⚠  {api_key_env} is not set in environment or .env file.", style="yellow", markup=False
         )
         console.print("   AI features (smart recommendations) will be skipped.")
-        console.print(f"   Add it to your .env file later: {api_key_env}=your_key_here\n")
+        console.print(f"   Add it to your .env file later: {api_key_env}=your_key_here\n", markup=False)
 
     languages = Prompt.ask(
         "Output languages (comma-separated)",
@@ -208,9 +208,9 @@ def select_sources(
         origin_style = "green" if src.get("origin") == "preset" else "cyan"
         table.add_row(
             str(i + 1),
-            src.get("type", "?"),
-            src.get("description", ""),
-            f"[{origin_style}]{src.get('origin', '?')}[/{origin_style}]",
+            Text(src.get("type") or "?"),
+            Text(src.get("description") or ""),
+            Text(src.get("origin") or "?", style=origin_style),
             "✓",
         )
 
@@ -273,6 +273,15 @@ def build_config(
                 repo=cfg.get("repo", ""),
                 enabled=True,
             ))
+        elif src_type == "github_trending":
+            github_sources.append(GitHubSourceConfig(
+                type="trending",
+                since=cfg.get("since"),
+                language=cfg.get("language"),
+                spoken_language=cfg.get("spoken_language"),
+                enabled=True,
+                category=cfg.get("category", ""),
+            ))
         elif src_type == "rss":
             rss_sources.append(RSSSourceConfig(
                 name=cfg.get("name", ""),
@@ -299,13 +308,6 @@ def build_config(
         elif src_type == "hackernews":
             hn_enabled = True
 
-    # Keep HackerNews as the fallback when no recommendation was selected.
-    hn_config = HackerNewsConfig(
-        enabled=hn_enabled or not selected_sources,
-        fetch_top_stories=30,
-        min_score=100,
-    )
-
     reddit_config = RedditConfig(
         enabled=bool(reddit_subreddits or reddit_users),
         subreddits=reddit_subreddits,
@@ -320,7 +322,7 @@ def build_config(
 
     sources = SourcesConfig(
         github=github_sources,
-        hackernews=hn_config,
+        hackernews=HackerNewsConfig(enabled=hn_enabled),
         rss=rss_sources,
         reddit=reddit_config,
         telegram=telegram_config,
@@ -368,27 +370,44 @@ def merge_configs(new_config: Config, existing_config: Config) -> Config:
     target, incoming = merged.sources, new_config.sources
     _append_new(target.github, incoming.github, _gh_key)
     _append_new(target.rss, incoming.rss, lambda feed: str(feed.url))
-    _append_new(target.reddit.subreddits, incoming.reddit.subreddits, lambda sub: sub.subreddit)
-    _append_new(target.reddit.users, incoming.reddit.users, lambda user: user.username)
-    _append_new(target.telegram.channels, incoming.telegram.channels, lambda channel: channel.channel)
+    reddit_subreddits_added = _append_new(
+        target.reddit.subreddits, incoming.reddit.subreddits, lambda sub: sub.subreddit
+    )
+    reddit_users_added = _append_new(
+        target.reddit.users, incoming.reddit.users, lambda user: user.username
+    )
+    telegram_added = _append_new(
+        target.telegram.channels, incoming.telegram.channels, lambda channel: channel.channel
+    )
+    if incoming.hackernews.enabled:
+        target.hackernews.enabled = True
+    if (reddit_subreddits_added or reddit_users_added) and incoming.reddit.enabled:
+        target.reddit.enabled = True
+    if telegram_added and incoming.telegram.enabled:
+        target.telegram.enabled = True
     return merged
 
 
-def _append_new(existing, additions, key):
+def _append_new(existing, additions, key) -> bool:
     """Existing targets may intentionally appear under multiple profiles."""
     seen = {key(source) for source in existing}
+    added = False
     for source in additions:
         source_key = key(source)
         if source_key not in seen:
             existing.append(source.model_copy(deep=True))
             seen.add(source_key)
+            added = True
+    return added
 
 
-def _gh_key(src: GitHubSourceConfig) -> str:
+def _gh_key(src: GitHubSourceConfig) -> tuple[str | None, ...]:
     """Generate unique key for a GitHub source."""
     if src.type == "user_events":
-        return f"user:{src.username}"
-    return f"repo:{src.owner}/{src.repo}"
+        return src.type, src.username
+    if src.type == "trending":
+        return src.type, *src.trending_filters()
+    return src.type, src.owner, src.repo
 
 
 def main():
@@ -462,14 +481,11 @@ def main():
                 console.print("[yellow]AI returned no additional recommendations.[/yellow]")
     else:
         console.print(
-            f"\n[dim]Skipping AI recommendations ({ai_config.api_key_env} not set)[/dim]"
+            f"\nSkipping AI recommendations ({ai_config.api_key_env} not set)", style="dim", markup=False
         )
 
     # Step 5: Interactive source selection
     selected = select_sources(preset_sources, ai_sources)
-
-    if not selected:
-        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
 
     # Step 6: Build config
     config = build_config(ai_config, selected)
@@ -477,25 +493,33 @@ def main():
     # Merge with existing config if present
     try:
         existing = storage.load_config()
-        if Confirm.ask(
-            "\nExisting config.json found. Merge new sources into it?",
-            default=True,
-            console=console,
-        ):
-            config = merge_configs(config, existing)
     except FileNotFoundError:
-        pass
+        existing = None
+
+    if existing is not None and Confirm.ask(
+        "\nExisting config.json found. Merge new sources into it?",
+        default=True,
+        console=console,
+    ):
+        config = merge_configs(config, existing)
+        if not selected:
+            console.print("[yellow]No sources selected. Keeping the existing HackerNews setting.[/yellow]")
+    elif not selected:
+        config.sources.hackernews.enabled = True
+        console.print("[yellow]No sources selected. Adding HackerNews as default.[/yellow]")
 
     # Save
     path = storage.save_config(config, backup=True)
 
     # Summary
     console.print(Panel(
-        f"[green]✓ Configuration saved to {path}[/green]\n\n"
-        f"  AI:      {ai_config.provider.value} / {ai_config.model}\n"
-        f"  Sources: {_count_sources(config)} total\n"
-        f"  Profile: {config.processing.default_profile}\n\n"
-        f"Run [bold cyan]horizon[/bold cyan] to start aggregating!",
+        Text.assemble(
+            (f"✓ Configuration saved to {path}\n\n", "green"),
+            f"  AI:      {ai_config.provider.value} / {ai_config.model}\n",
+            f"  Sources: {_count_sources(config)} total\n",
+            f"  Profile: {config.processing.default_profile}\n\n",
+            "Run ", ("horizon", "bold cyan"), " to start aggregating!",
+        ),
         title="Setup Complete",
         border_style="green",
     ))

@@ -9,7 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from pydantic import ValidationError
+from rich.console import Console
 
+from src.common.url_security import UnsafeURLError
 from src.models import (
     ClassificationResult,
     ContentAnalysis,
@@ -134,49 +136,21 @@ class TestRenderDictAndList:
         assert parsed_back["content"] == summary
 
 
-class TestTruncate:
-    def test_short_value_not_truncated(self):
-        value = "hello"
-        result = _truncate(value, limit=100, split="---")
-        assert result == value
-
-    def test_truncate_by_segments(self):
-        # "aaa---bbb---ccc" → segments: "aaa"(3), "bbb"(3+3=6), "ccc"(3+3=6)
-        # limit=10 → keep "aaa"(3) + "bbb"(6) = 9 ≤ 10, drop "ccc"
-        value = "aaa---bbb---ccc"
-        result = _truncate(value, limit=10, split="---")
-        assert result == "aaa---bbb"
-
-    def test_single_segment_exceeds_limit_still_kept(self):
-        # First segment alone exceeds limit, but we always keep it
-        value = "abcdefghij---xyz"
-        result = _truncate(value, limit=5, split="---")
-        assert result == "abcdefghij"
-        assert "xyz" not in result
-
-    def test_no_split_delimiter_in_value(self):
-        # Value doesn't contain the split delimiter — returned as-is
-        value = "abcdefghij"
-        result = _truncate(value, limit=5, split="---")
-        # Without delimiter, entire value is one segment, always kept
-        assert result == value
-
-    def test_empty_value(self):
-        result = _truncate("", limit=10, split="---")
-        assert result == ""
-
-    def test_exact_limit_with_join(self):
-        # "aaa---bbb" → seg1=3, seg2=3+3(join)=6, total=9
-        # limit=9 → exact fit, keep both
-        value = "aaa---bbb"
-        result = _truncate(value, limit=9, split="---")
-        assert result == value
-
-    def test_one_char_over_limit(self):
-        # "aaa---bbb" → total=9 chars, limit=8 → drop "bbb"
-        value = "aaa---bbb"
-        result = _truncate(value, limit=8, split="---")
-        assert result == "aaa"
+@pytest.mark.parametrize(
+    "value, limit, expected",
+    [
+        ("", 10, ""),
+        ("hello", 100, "hello"),
+        ("aaa---bbb---ccc", 10, "aaa---bbb"),
+        ("aaa---bbb", 9, "aaa---bbb"),
+        ("aaa---bbb", 8, "aaa"),
+        # Keep the first segment even when it exceeds the limit.
+        ("abcdefghij---xyz", 5, "abcdefghij"),
+        ("abcdefghij", 5, "abcdefghij"),
+    ],
+)
+def test_truncate_keeps_whole_segments(value, limit, expected):
+    assert _truncate(value, limit=limit, split="---") == expected
 
 
 class TestRenderParameterized:
@@ -707,7 +681,7 @@ class TestWebhookNotifier:
             mock_client.__aexit__ = AsyncMock(return_value=False)
             mock_client_cls.return_value = mock_client
 
-            result = _run_async(notifier.notify({"date": "2026-04-24"}))
+            _run_async(notifier.notify({"date": "2026-04-24"}))
             call_kwargs = mock_client.post.call_args[1]
             assert call_kwargs["headers"]["X-Auth"] == "token123"
             assert call_kwargs["headers"]["X-Secret"] == "abc"
@@ -1443,100 +1417,56 @@ class TestSendFailureNotification:
 
 
 class TestURLValidation:
-    def test_valid_https_url_passes(self):
-        os.environ[_TEST_URL_ENV] = "https://example.com/webhook"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://example.com/webhook"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_valid_http_url_passes(self):
-        os.environ[_TEST_URL_ENV] = "http://example.com:8080/hook"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "http://example.com:8080/hook"
-        del os.environ[_TEST_URL_ENV]
-
     @pytest.mark.parametrize(
-        "url",
+        "url, expected",
         [
-            "http://localhost/hook",
-            "http://api.localhost/hook",
-            "https://user:password@example.com/hook",
+            (_TEST_URL, _TEST_URL),
+            ("http://example.com:8080/hook", "http://example.com:8080/hook"),
+            (f"  {_TEST_URL}  ", _TEST_URL),
+            (
+                r"https://oapi.dingtalk.com/robot/send\?access_token\=abc123",
+                "https://oapi.dingtalk.com/robot/send?access_token=abc123",
+            ),
         ],
     )
-    def test_unsafe_url_raises_value_error(self, url):
-        os.environ[_TEST_URL_ENV] = url
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        try:
-            with pytest.raises(ValueError):
-                WebhookNotifier(config)
-        finally:
-            del os.environ[_TEST_URL_ENV]
+    def test_normalizes_valid_url(self, monkeypatch, url, expected):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
+        assert WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)).url == expected
 
-    def test_no_hostname_raises_value_error(self):
-        """URLs without a hostname raise ValueError."""
-        os.environ[_TEST_URL_ENV] = "http://"
+    @pytest.mark.parametrize(
+        "url, message",
+        [
+            ("http://localhost/hook", None),
+            ("http://api.localhost/hook", None),
+            ("https://user:password@example.com/hook", None),
+            ("http://", "no hostname"),
+            ("ftp://example.com", "http or https"),
+            ("not-a-url", "http or https"),
+            ("://", "http or https"),
+            ("http://example.com:abc", "structurally invalid"),
+        ],
+    )
+    def test_rejects_invalid_url(self, monkeypatch, url, message):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
         config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="no hostname"):
+        with pytest.raises(ValueError, match=message):
             WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
 
-    def test_wrong_scheme_raises_value_error(self):
-        """URLs with non-http/https scheme raise ValueError."""
-        for bad_url in ["ftp://example.com", "not-a-url", "://"]:
-            os.environ[_TEST_URL_ENV] = bad_url
-            config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-            try:
-                with pytest.raises(ValueError, match="http or https"):
-                    WebhookNotifier(config)
-            finally:
-                del os.environ[_TEST_URL_ENV]
+    @pytest.mark.parametrize("url_env", [_TEST_URL_ENV, None])
+    def test_missing_url(self, monkeypatch, url_env):
+        monkeypatch.delenv(_TEST_URL_ENV, raising=False)
+        assert WebhookNotifier(WebhookConfig(enabled=True, url_env=url_env)).url is None
 
-    def test_invalid_port_raises_value_error(self):
-        """httpx.URL catches structurally invalid ports like 'abc'."""
-        os.environ[_TEST_URL_ENV] = "http://example.com:abc"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="structurally invalid"):
-            WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
-
-    def test_empty_env_var_value_raises_value_error(self):
-        """Env var exists but is empty string → ValueError."""
-        os.environ[_TEST_URL_ENV] = ""
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        with pytest.raises(ValueError, match="empty"):
-            WebhookNotifier(config)
-        del os.environ[_TEST_URL_ENV]
-
-    def test_env_var_not_set_sets_url_none(self):
-        """url_env configured but env var doesn't exist → url=None + console warning."""
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        os.environ.pop(_TEST_URL_ENV, None)
-        notifier = WebhookNotifier(config)
+    @pytest.mark.parametrize("url", ["", " "])
+    def test_empty_url_is_skipped(self, monkeypatch, url):
+        monkeypatch.setenv(_TEST_URL_ENV, url)
+        console = MagicMock()
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
         assert notifier.url is None
-
-    def test_url_env_null_sets_url_none(self):
-        """url_env=None in config → url=None + console warning."""
-        config = WebhookConfig(enabled=True, url_env=None)
-        notifier = WebhookNotifier(config)
-        assert notifier.url is None
-
-    def test_whitespace_url_stripped_and_validated(self):
-        """URL with surrounding whitespace is stripped before validation."""
-        os.environ[_TEST_URL_ENV] = "  https://example.com/webhook  "
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://example.com/webhook"
-        del os.environ[_TEST_URL_ENV]
-
-    def test_shell_escape_artifacts_stripped(self):
-        """Shell escape artifacts like \\? and \\= are auto-stripped from URL."""
-        os.environ[_TEST_URL_ENV] = "https://oapi.dingtalk.com/robot/send\\?access_token\\=abc123"
-        config = WebhookConfig(enabled=True, url_env=_TEST_URL_ENV)
-        notifier = WebhookNotifier(config)
-        assert notifier.url == "https://oapi.dingtalk.com/robot/send?access_token=abc123"
-        del os.environ[_TEST_URL_ENV]
+        assert "not set or empty" in str(console.print.call_args)
+        result = _run_async(notifier.notify({}))
+        assert result.status == WebhookDeliveryStatus.SKIPPED
+        assert "not set or empty" in result.detail
 
 
 # ── HTTP status code handling ──
@@ -1558,7 +1488,9 @@ def notify(monkeypatch):
 
 
 class TestHTTPStatusHandling:
-    @pytest.mark.parametrize("body", ['{"code":0,"msg":"ok"}', "OK", '[{"id": 123}]', '"accepted"', "null"])
+    @pytest.mark.parametrize("body", [
+        '{"code":0,"msg":"ok"}', '{"code":200,"message":"success"}', "OK", '[{"id": 123}]', '"accepted"', "null",
+    ])
     def test_2xx_success(self, notify, body):
         mime = "text/plain" if body == "OK" else "application/json"
         result, printed = notify(httpx.Response(200, text=body, headers={"Content-Type": mime}))
@@ -1569,6 +1501,7 @@ class TestHTTPStatusHandling:
 
     @pytest.mark.parametrize("body,platform,detail", [
         ({"code": 19001, "msg": "invalid token"}, "Feishu/Lark", "19001"),
+        ({"code": 400, "message": "device key is empty"}, "Feishu/Lark", "400"),
         ({"errcode": 400, "errmsg": "invalid token"}, "DingTalk", "errcode=400"),
         ({"ok": False, "error": "invalid_token"}, "Slack/Discord", "invalid_token"),
     ])
@@ -1576,7 +1509,26 @@ class TestHTTPStatusHandling:
         result, printed = notify(httpx.Response(200, json=body))
         assert result.status == WebhookDeliveryStatus.PLATFORM_FAILURE
         assert not result.sent and result.status_code == 200
-        assert platform in printed and detail in printed and "[yellow]" in printed
+        assert platform in printed and detail in printed and "style='yellow'" in printed
+
+    @pytest.mark.parametrize("outcome", [
+        httpx.Response(200, json={"code": 19001, "msg": "bad [/card] tag"}),
+        httpx.Response(600, text="bad [/card] tag"),
+        UnsafeURLError("bad [/card] tag"),
+        httpx.ConnectError("bad [/card] tag"),
+        httpx.ReadTimeout("bad [/card] tag"),
+        RuntimeError("bad [/card] tag"),
+    ])
+    def test_brackets_in_errors_are_printed_as_text(self, monkeypatch, outcome):
+        monkeypatch.setenv(_TEST_URL_ENV, _TEST_URL)
+        console = Console(record=True, width=200)
+        notifier = WebhookNotifier(WebhookConfig(enabled=True, url_env=_TEST_URL_ENV), console=console)
+
+        with patch("src.services.webhook.safe_request", AsyncMock(side_effect=[outcome])):
+            result = _run_async(notifier.notify({"date": "2026-04-24"}))
+
+        assert not result.sent
+        assert "bad [/card] tag" in " ".join(console.export_text().split())
 
     def test_2xx_long_platform_error_is_parsed_before_truncation(self, notify, caplog):
         response = httpx.Response(200, json={"msg": "x" * 600 + "message-tail", "code": 19001})
@@ -1782,7 +1734,9 @@ class TestWeComWebhook:
         assert body["template_card"]["horizontal_content_list"][-1]["media_id"] == "MEDIA-1"
         assert body == json.loads(preview["body"].replace("<uploaded media_id>", "MEDIA-1"))
 
-    @pytest.mark.parametrize("reply", [{"errcode": 93000}, {"errcode": 0}, []])
+    @pytest.mark.parametrize("reply", [
+        {"errcode": 93000}, {"errcode": 40058, "errmsg": "bad [/media]"}, {"errcode": 0}, [],
+    ])
     def test_bad_upload_response_stops_before_card(self, monkeypatch, reply):
         notifier = self._notifier(monkeypatch)
         request = AsyncMock(return_value=httpx.Response(200, json=reply))
