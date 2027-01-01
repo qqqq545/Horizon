@@ -195,6 +195,7 @@ class BlueskyScraper(BaseScraper):
             "reposts": count_or_zero(post.get("repostCount")),
             "replies": count_or_zero(post.get("replyCount")),
             "external_url": card_url or None,
+            "category": cfg.category,
         }
         if is_repost:
             metadata.update(repost_metadata(parse_timestamp(created_at), reposted_at))
@@ -245,6 +246,8 @@ class BlueskyScraper(BaseScraper):
         if not isinstance(embed, dict):
             return ""
         media = embed.get("media") if isinstance(embed.get("media"), dict) else embed
+        if media.get("$type") in ("app.bsky.embed.gallery", "app.bsky.embed.gallery#view"):
+            return join_field(media.get("items"), "alt")
         images = media.get("images")
         return join_field(images if isinstance(images, list) else [media], "alt")
 
