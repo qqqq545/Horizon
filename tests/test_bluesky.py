@@ -221,6 +221,18 @@ def test_embeds_and_malformed_posts():
     assert "Headline" in both.content and "Quoted post" in both.content
 
 
+@pytest.mark.parametrize("with_media", [False, True])
+def test_quoted_post_names_its_author(with_media):
+    view = {"author": {"handle": "bob.example.com"}, "value": {"text": "We will ship it."}}
+    embed = {"record": {"record": view}, "media": {}} if with_media else {"record": view}
+    payload = {"posts": [post("reply", "I doubt it.", embed=embed)]}
+
+    item, = fetch(lambda _: httpx.Response(200, json=payload), keywords=[SEARCH]).items
+
+    assert item.title == "I doubt it."
+    assert item.content == "I doubt it.\n\nQuoted post by @bob.example.com:\nWe will ship it."
+
+
 def test_image_descriptions_keep_posts_without_text():
     images = {"images": [{"alt": "Chart: 3x faster"}, {"alt": ""}, {"alt": "Table of results"}]}
     payload = {
@@ -237,7 +249,7 @@ def test_image_descriptions_keep_posts_without_text():
         ("Chart: 3x faster", "Chart: 3x faster\nTable of results"),
         ("Demo of the robot.", "Demo of the robot. " + "x" * 90),
         ("Our results", "Our results\n\nMedia description:\nChart: 3x faster\nTable of results"),
-        ("Quoted post", "Quoted post\n\nMedia description:\nChart: 3x faster\nTable of results"),
+        ("Quoted post", "Quoted post:\nQuoted post\n\nMedia description:\nChart: 3x faster\nTable of results"),
     ]
 
 
@@ -261,8 +273,12 @@ def test_gallery_descriptions_keep_image_only_posts_and_follow_quoted_text():
 
     assert [(item.title, item.content) for item in result.items] == [
         ("Training costs", "Training costs\nInference costs"),
-        ("Model benchmarks", "Model benchmarks\n\nMedia description:\nTraining costs\nInference costs"),
+        ("Model benchmarks", "Quoted post:\nModel benchmarks\n\nMedia description:\nTraining costs\nInference costs"),
     ]
+
+
+def facet(url):
+    return {"features": [{"$type": "app.bsky.richtext.facet#link", "uri": url}]}
 
 
 def test_facet_links_append_after_original_text():
@@ -270,9 +286,6 @@ def test_facet_links_append_after_original_text():
     # appended only when it is not already in the text or the link card.
     uri = "https://example.com/very/long/path/to/the/full-article?ref=bluesky"
     card_uri = "https://example.com/card"
-
-    def facet(url):
-        return {"features": [{"$type": "app.bsky.richtext.facet#link", "uri": url}]}
 
     label = post("label", "Read Now", embed={"external": {"uri": card_uri, "title": "Card"}})
     label["record"]["facets"] = [
@@ -288,6 +301,28 @@ def test_facet_links_append_after_original_text():
     assert labelled.title == "Read Now"
     assert labelled.content == f"Read Now\n{uri}\n\nCard\n{card_uri}"
     assert already.content == f"See {uri}"
+
+
+@pytest.mark.parametrize("suffix, append", [
+    ("3", True),
+    ("?view=all", True),
+    (".", False),
+    ("）后文", False),
+    ("」です", False),
+    ("；另外", False),
+    ("的说明", False),
+    ("을 참고", False),
+    ("**", False),
+])
+def test_facet_link_must_match_a_complete_url(suffix, append):
+    uri = "https://example.com/issues/12"
+    text = f"Compare #12 with {uri}{suffix}"
+    item = post("compare", text)
+    item["record"]["facets"] = [facet(uri)]
+
+    result = fetch(lambda _: httpx.Response(200, json={"posts": [item]}), keywords=[SEARCH])
+
+    assert result.items[0].content == (f"{text}\n{uri}" if append else text)
 
 
 def test_same_uri_keeps_distinct_profiles_and_prefers_config_order():
